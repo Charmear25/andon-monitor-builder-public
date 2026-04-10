@@ -1,0 +1,134 @@
+name: Build Andon Monitor
+
+on:
+  repository_dispatch:
+    types: [build-andon]
+  
+  workflow_dispatch:
+    inputs:
+      site_name:
+        description: 'Site / Building Name'
+        required: true
+        type: string
+      config_file:
+        description: 'Config JSON (paste content)'
+        required: true
+        type: string
+
+jobs:
+  build:
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    
+    steps:
+      - name: Prepare Config
+        id: config
+        shell: pwsh
+        run: |
+          if ("${{ github.event_name }}" -eq "repository_dispatch") {
+            $siteName = "${{ github.event.client_payload.site_name }}"
+            $slackWebhook = "${{ github.event.client_payload.slack_webhook }}"
+            $emailDomain = "${{ github.event.client_payload.email_domain }}"
+            $afeConfig = "${{ github.event.client_payload.afe_config }}"
+          } else {
+            $configInput = '${{ github.event.inputs.config_file }}'
+            $config = $configInput | ConvertFrom-Json
+            $siteName = $config.site_name
+            $slackWebhook = $config.slack_webhook
+            $emailDomain = $config.email_domain
+            $afeConfig = $config.afe_units | ConvertTo-Json -Depth 10
+          }
+          
+          echo "SITE_NAME=$siteName" >> $env:GITHUB_OUTPUT
+          echo "SLACK_WEBHOOK=$slackWebhook" >> $env:GITHUB_OUTPUT
+          echo "EMAIL_DOMAIN=$emailDomain" >> $env:GITHUB_OUTPUT
+          $afeConfig | Out-File -FilePath "afe_config.json" -Encoding utf8
+
+      - name: Download Core Application
+        shell: pwsh
+        env:
+          CORE_TOKEN: ${{ secrets.CORE_ACCESS_TOKEN }}
+          CORE_REPO: ${{ secrets.CORE_REPO }}
+        run: |
+          $headers = @{
+            "Authorization" = "token $env:CORE_TOKEN"
+            "Accept" = "application/vnd.github.v3+json"
+          }
+          $releaseUrl = "https://api.github.com/repos/$env:CORE_REPO/releases/latest"
+          $release = Invoke-RestMethod -Uri $releaseUrl -Headers $headers
+          $assetUrl = $release.assets | Where-Object { $_.name -eq "andon-source.tar.gz" } | Select-Object -ExpandProperty url -First 1
+          if ($assetUrl) {
+            Invoke-WebRequest -Uri $assetUrl -Headers $headers -OutFile "andon-source.tar.gz"
+            tar -xzf andon-source.tar.gz
+          }
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install Dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install pyinstaller
+
+      - name: Create Config and Tag Files
+        shell: pwsh
+        env:
+          SITE_NAME: ${{ steps.config.outputs.SITE_NAME }}
+          SLACK_WEBHOOK: ${{ steps.config.outputs.SLACK_WEBHOOK }}
+          EMAIL_DOMAIN: ${{ steps.config.outputs.EMAIL_DOMAIN }}
+        run: |
+          $afeConfig = Get-Content "afe_config.json" -Raw | ConvertFrom-Json
+          $afeUnitNames = @()
+          foreach ($afe in $afeConfig) { $afeUnitNames += $afe.name }
+          $config = @{
+            site_name = $env:SITE_NAME
+            slack_webhook = $env:SLACK_WEBHOOK
+            email_domain = $env:EMAIL_DOMAIN
+            afe_units = $afeUnitNames
+            notification_settings = @{ first_reminder_minutes = 5; second_reminder_seconds = 30 }
+            require_installation = $true
+          }
+          $config | ConvertTo-Json -Depth 10 | Out-File -FilePath "config.json" -Encoding utf8
+          foreach ($afe in $afeConfig) {
+            $fileName = "Formatted_$($afe.name)_CS.txt"
+            $afe.tags | Out-File -FilePath $fileName -Encoding utf8
+          }
+
+      - name: Build EXE
+        shell: pwsh
+        env:
+          SITE_NAME: ${{ steps.config.outputs.SITE_NAME }}
+        run: |
+          pyinstaller --onefile --windowed --name "AndonMonitor-$env:SITE_NAME" andon.py
+
+      - name: Create Release
+        shell: pwsh
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SITE_NAME: ${{ steps.config.outputs.SITE_NAME }}
+        run: |
+          $exePath = "dist/AndonMonitor-$env:SITE_NAME.exe"
+          $timestamp = Get-Date -Format "yyyyMMdd-HHmmss"
+          $tagName = "$env:SITE_NAME-$timestamp"
+          $headers = @{ "Authorization" = "token $env:GITHUB_TOKEN"; "Accept" = "application/vnd.github.v3+json" }
+          $releaseBody = @{
+            tag_name = $tagName
+            name = "Andon Monitor - $env:SITE_NAME"
+            body = "Site: $env:SITE_NAME`n`nDownload and run the .exe below. No installation required!"
+            draft = $false
+            prerelease = $false
+          } | ConvertTo-Json -Depth 10
+          $release = Invoke-RestMethod -Uri "https://api.github.com/repos/${{ github.repository }}/releases" -Method Post -Headers $headers -Body $releaseBody
+          $uploadUrl = $release.upload_url -replace '\{\?name,label\}', "?name=AndonMonitor-$env:SITE_NAME.exe"
+          $exeBytes = [System.IO.File]::ReadAllBytes($exePath)
+          Invoke-RestMethod -Uri $uploadUrl -Method Post -Headers @{ "Authorization" = "token $env:GITHUB_TOKEN"; "Content-Type" = "application/octet-stream" } -Body $exeBytes
+
+      - name: Cleanup
+        if: always()
+        run: |
+          Remove-Item -Path "andon.py" -ErrorAction SilentlyContinue
+          Remove-Item -Path "requirements.txt" -ErrorAction SilentlyContinue
